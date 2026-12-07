@@ -73,6 +73,7 @@ pub trait Embedder: Send + Sync {
 
 /// L2-normalize a vector in place. A zero (or non-finite) vector is left as an
 /// all-zeros vector — callers treat such vectors as "no signal" and skip them.
+#[cfg(test)]
 fn l2_normalize(v: &mut [f32]) {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
     let norm = norm_sq.sqrt();
@@ -91,10 +92,12 @@ fn l2_normalize(v: &mut [f32]) {
 /// is a bag-of-hashed-tokens model: two texts that share tokens map onto
 /// overlapping buckets and therefore have a higher dot product (== cosine, since
 /// normalized). That property is exactly what makes search ranking testable.
+#[cfg(test)]
 pub struct MockEmbedder {
     dim: usize,
 }
 
+#[cfg(test)]
 impl MockEmbedder {
     /// Default dimensionality for the mock. Small on purpose — keeps test
     /// vectors cheap while still leaving enough buckets to avoid pathological
@@ -138,12 +141,14 @@ impl MockEmbedder {
     }
 }
 
+#[cfg(test)]
 impl Default for MockEmbedder {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl Embedder for MockEmbedder {
     fn dim(&self) -> usize {
         self.dim
@@ -211,7 +216,11 @@ mod tests {
     fn vectors_are_l2_normalized() {
         let e = MockEmbedder::new();
         let v = e.embed_query("alpha beta gamma");
-        assert!((norm(&v) - 1.0).abs() < 1e-5, "expected unit norm, got {}", norm(&v));
+        assert!(
+            (norm(&v) - 1.0).abs() < 1e-5,
+            "expected unit norm, got {}",
+            norm(&v)
+        );
     }
 
     #[test]
@@ -250,7 +259,10 @@ mod tests {
     fn empty_text_is_zero_vector() {
         let e = MockEmbedder::new();
         let v = e.embed_query("   ");
-        assert!(v.iter().all(|&x| x == 0.0), "blank text must give zero vector");
+        assert!(
+            v.iter().all(|&x| x == 0.0),
+            "blank text must give zero vector"
+        );
         assert_eq!(norm(&v), 0.0);
     }
 

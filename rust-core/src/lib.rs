@@ -264,9 +264,7 @@ fn dispatch(method: &str, payload_json: &str) -> String {
         "configure" => match parse_config(&payload) {
             // An unknown built-in `model` name is a structural `bad_model`
             // error returned BEFORE the store is touched — never a silent
-            // fallback. Only the NAME is checked up front; a known model that
-            // then fails to LOAD keeps the existing degrade-to-mock semantics
-            // inside `build_embedder` (non-fatal, dim reverts to the mock's).
+            // fallback. Model load failures are structural errors.
             Ok(config) => match validate_builtin_model(&config) {
                 Err(msg) => Envelope::err(codes::BAD_MODEL, msg),
                 Ok(()) => {
@@ -277,7 +275,12 @@ fn dispatch(method: &str, payload_json: &str) -> String {
                                 .to_json_string()
                         }
                     };
-                    let res = store::configure(&mut core, config);
+                    let res = match store::configure(&mut core, config) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            return Envelope::err(codes::MODEL_LOAD_FAILED, e).to_json_string()
+                        }
+                    };
                     Envelope::ok(json!({
                         "configured": true,
                         "dim": res.dim,
@@ -420,15 +423,22 @@ fn dispatch(method: &str, payload_json: &str) -> String {
                     }
                 };
                 let res = store::search(&core, req);
+                if !res.degraded {
+                    if let Some(error) = &res.error {
+                        return Envelope::err(codes::EMBED_FAILED, error).to_json_string();
+                    }
+                }
                 let hits: Vec<Value> = res
                     .hits
                     .iter()
                     .map(|h| hit_to_json(h, include_text))
                     .collect();
-                Envelope::ok(json!({
-                    "hits": hits,
-                    "partial": res.partial,
-                }))
+                let mut result = json!({"hits": hits, "partial": res.partial});
+                if res.degraded {
+                    result["degraded"] = json!(true);
+                    result["error"] = json!({"code": codes::EMBED_FAILED, "message": res.error});
+                }
+                Envelope::ok(result)
             }
             Err(e) => Envelope::err(codes::BAD_PAYLOAD, e),
         },
@@ -511,10 +521,7 @@ fn dispatch(method: &str, payload_json: &str) -> String {
             Err(e) => Envelope::err(codes::BAD_PAYLOAD, e),
         },
 
-        other => Envelope::err(
-            codes::UNKNOWN_METHOD,
-            format!("no such method: '{other}'"),
-        ),
+        other => Envelope::err(codes::UNKNOWN_METHOD, format!("no such method: '{other}'")),
     };
 
     envelope.to_json_string()
@@ -618,8 +625,7 @@ fn parse_index_request(payload: &Value) -> Result<IndexRequest, String> {
 
     let mut segments = Vec::with_capacity(segments_val.len());
     for (i, s) in segments_val.iter().enumerate() {
-        let text = opt_str(s, "text")
-            .ok_or_else(|| format!("segment[{i}] missing 'text'"))?;
+        let text = opt_str(s, "text").ok_or_else(|| format!("segment[{i}] missing 'text'"))?;
         segments.push(SegmentInput {
             text,
             embed_text: opt_str(s, "embed_text"),
@@ -742,9 +748,11 @@ fn parse_delete_collection_request(payload: &Value) -> Result<String, String> {
 /// Parse a `search` payload. `query` required; `k` defaults to 10; `mode`
 /// defaults to `dense` (an unknown mode also falls back to `dense`).
 fn parse_search_request(payload: &Value) -> Result<SearchRequest, String> {
-    let query = opt_str(payload, "query")
-        .ok_or_else(|| "missing 'query'".to_string())?;
-    let k = opt_u64(payload, "k").map(|v| v as usize).unwrap_or(10).max(1);
+    let query = opt_str(payload, "query").ok_or_else(|| "missing 'query'".to_string())?;
+    let k = opt_u64(payload, "k")
+        .map(|v| v as usize)
+        .unwrap_or(10)
+        .max(1);
     let min_score = payload
         .get("min_score")
         .and_then(|x| x.as_f64())
@@ -797,7 +805,9 @@ fn parse_grep_request(payload: &Value) -> Result<GrepRequest, String> {
         .map(|v| v as usize)
         .unwrap_or(200)
         .max(1);
-    let context_lines = opt_u64(payload, "context_lines").map(|v| v as usize).unwrap_or(0);
+    let context_lines = opt_u64(payload, "context_lines")
+        .map(|v| v as usize)
+        .unwrap_or(0);
     let max_per_doc = opt_u64(payload, "max_per_doc").map(|v| v as usize);
     Ok(GrepRequest {
         pattern,
@@ -1118,8 +1128,10 @@ mod tests {
         let lc = call("list_collections", "");
         let arr = lc["result"]["collections"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
-        let by_name: std::collections::HashMap<&str, &Value> =
-            arr.iter().map(|c| (c["name"].as_str().unwrap(), c)).collect();
+        let by_name: std::collections::HashMap<&str, &Value> = arr
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c))
+            .collect();
         assert_eq!(by_name["alpha"]["description"], json!("Alpha corpus"));
         assert_eq!(by_name["beta"]["description"], json!("Beta corpus"));
 
@@ -1151,16 +1163,53 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_failed_query_degrades_to_keyword() {
+        let _g = e2e_guard();
+        call(
+            "index_segments",
+            r#"{"collection":"test","doc_id":"d1","segments":[{"text":"needle match"}]}"#,
+        );
+        call(
+            "index_segments",
+            r#"{"collection":"test","doc_id":"d2","segments":[{"text":"unrelated"}]}"#,
+        );
+        struct FailedQuery;
+        impl crate::embed::Embedder for FailedQuery {
+            fn dim(&self) -> usize { 2 }
+            fn embed_passages(&self, _: &[String]) -> Vec<Vec<f32>> { Vec::new() }
+            fn embed_query(&self, _: &str) -> Vec<f32> { vec![0.0, 0.0] }
+            fn last_error(&self) -> Option<String> { Some("query inference failed".into()) }
+        }
+        // Even a dimension-matching zero vector must never enter dense fusion.
+        CORE.write().unwrap().embedder = Some(std::sync::Arc::new(FailedQuery));
+        let keyword = call("search", r#"{"query":"needle","mode":"keyword"}"#);
+        let hybrid = call("search", r#"{"query":"needle","mode":"hybrid"}"#);
+        assert_eq!(hybrid["ok"], true);
+        assert_eq!(hybrid["result"]["degraded"], true);
+        assert_eq!(hybrid["result"]["error"]["code"], "embed_failed");
+        assert_eq!(hybrid["result"]["error"]["message"], "query inference failed");
+        assert_eq!(hybrid["result"]["hits"], keyword["result"]["hits"]);
+        assert_eq!(hybrid["result"]["hits"].as_array().unwrap().len(), 1);
+        let dense = call("search", r#"{"query":"needle","mode":"dense"}"#);
+        assert_eq!(dense["error"]["code"], "embed_failed");
+    }
+
+    #[test]
     fn configure_echoes_dim_and_config() {
         let _g = e2e_guard();
         let v = call(
             "configure",
-            r#"{"model_path":"/models/bge","normalize":true,"device":"cpu","max_seq_len":512}"#,
+            r#"{"normalize":true,"device":"cpu","max_seq_len":512}"#,
         );
         assert_eq!(v["ok"], json!(true));
         assert_eq!(v["result"]["configured"], json!(true));
         assert!(v["result"]["dim"].as_u64().unwrap() > 0);
-        assert_eq!(v["result"]["model_path"], json!("/models/bge"));
+        assert!(v["result"]["model_path"].is_null());
+        let failed = call(
+            "configure",
+            r#"{"model_path":"/models/bge","device":"cpu"}"#,
+        );
+        assert_eq!(failed["error"]["code"], "model_load_failed");
         assert_eq!(v["result"]["device"], json!("cpu"));
         assert_eq!(v["result"]["max_seq_len"], json!(512));
     }
@@ -1346,7 +1395,10 @@ mod tests {
                 "meta":{"lang":"ru","status":"published"},
                 "segments":[{"text":"shared token alpha beta"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -1442,7 +1494,10 @@ mod tests {
                 "meta":{"kind":"manual"},
                 "segments":[{"text":"first line ERROR here\r\nsecond plain line\r\nthird Error again\r\nfourth done"}]}"#,
         );
-        assert!(store::wait_until_ready("docs", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "docs",
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -1469,7 +1524,11 @@ mod tests {
             r#"{"pattern":"error","collection":"docs","ignore_case":true}"#,
         );
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert_eq!(hits.len(), 2, "case-insensitive matches both ERROR and Error");
+        assert_eq!(
+            hits.len(),
+            2,
+            "case-insensitive matches both ERROR and Error"
+        );
         // Line numbers are 1-based after CRLF normalization.
         assert_eq!(hits[0]["line_number"], json!(1));
         assert_eq!(hits[1]["line_number"], json!(3));
@@ -1529,7 +1588,10 @@ mod tests {
             r#"{"collection":"docs","doc_id":"n1","name":"b","meta":{"kind":"note"},
                 "segments":[{"text":"keyword target two"}]}"#,
         );
-        assert!(store::wait_until_ready("docs", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "docs",
+            std::time::Duration::from_secs(5)
+        ));
         // Filter to kind==manual → only m1 should match the same pattern.
         let v = call(
             "grep",
@@ -1556,7 +1618,10 @@ mod tests {
         assert_eq!(v["result"]["accepted"], json!(true));
         assert_eq!(v["result"]["collection"], json!("raw"));
         let doc_id = v["result"]["doc_id"].as_str().unwrap();
-        assert!(!doc_id.is_empty(), "auto doc_id must be returned in the ack");
+        assert!(
+            !doc_id.is_empty(),
+            "auto doc_id must be returned in the ack"
+        );
         assert!(v["result"]["segment_count"].as_u64().unwrap() >= 1);
     }
 
@@ -1577,7 +1642,10 @@ mod tests {
             json!("Feature files")
         );
         // A second doc without a description must not clear the label.
-        call("index_raw", r#"{"collection":"rawdesc","text":"more text"}"#);
+        call(
+            "index_raw",
+            r#"{"collection":"rawdesc","text":"more text"}"#,
+        );
         let st = call("stats", "");
         assert_eq!(
             st["result"]["collections"]["rawdesc"]["description"],
@@ -1648,7 +1716,10 @@ mod tests {
             r#"{"collection":"docs","doc_id":"atomic","name":"a",
                 "segments":[{"text":"a segment with no document line index"}]}"#,
         );
-        let v = call("get_segment", r#"{"doc_id":"atomic","line_start":1,"line_end":1}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"atomic","line_start":1,"line_end":1}"#,
+        );
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["error"]["code"], json!(codes::NO_LINE_INDEX));
     }
@@ -1657,7 +1728,10 @@ mod tests {
     fn get_segment_unknown_doc_is_not_found() {
         let _g = e2e_guard();
         call("configure", "{}");
-        let v = call("get_segment", r#"{"doc_id":"ghost","line_start":1,"line_end":1}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"ghost","line_start":1,"line_end":1}"#,
+        );
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["error"]["code"], json!(codes::NOT_FOUND));
     }
@@ -1676,11 +1750,17 @@ mod tests {
         let v = call("grep", r#"{"pattern":"database","collection":"raw"}"#);
         assert_eq!(v["ok"], json!(true));
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert!(!hits.is_empty(), "raw-doc text must be greppable right after accept");
+        assert!(
+            !hits.is_empty(),
+            "raw-doc text must be greppable right after accept"
+        );
         assert_eq!(hits[0]["doc_id"], json!("big"));
 
         // Dense-searchable once the worker finishes embedding the chunks.
-        assert!(store::wait_until_ready("raw", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "raw",
+            std::time::Duration::from_secs(5)
+        ));
         let v = call(
             "search",
             r#"{"query":"database connection","collection":"raw","k":5}"#,
@@ -1688,7 +1768,10 @@ mod tests {
         assert_eq!(v["ok"], json!(true));
         assert_eq!(v["result"]["partial"], json!(false));
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert!(!hits.is_empty(), "raw-doc chunks must be dense-searchable when ready");
+        assert!(
+            !hits.is_empty(),
+            "raw-doc chunks must be dense-searchable when ready"
+        );
         assert_eq!(hits[0]["doc_id"], json!("big"));
         // The hit carries the chunk's 1-based inclusive line range.
         assert!(hits[0]["line_start"].as_u64().is_some());
@@ -1713,7 +1796,10 @@ mod tests {
         assert_eq!(v["ok"], json!(true));
 
         // get_segment must return the oversized line WHOLE (line 2).
-        let v = call("get_segment", r#"{"doc_id":"ov","line_start":2,"line_end":2}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"ov","line_start":2,"line_end":2}"#,
+        );
         let text = v["result"]["text"].as_str().unwrap();
         assert_eq!(
             text,
@@ -1722,7 +1808,10 @@ mod tests {
         );
 
         // It still embeds (truncated) in the background and reaches Ready.
-        assert!(store::wait_until_ready("raw", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "raw",
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -1746,7 +1835,10 @@ mod tests {
             "failed index_raw must not create the collection"
         );
         // …and the doc must not be readable.
-        let v = call("get_segment", r#"{"doc_id":"bx","line_start":1,"line_end":1}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"bx","line_start":1,"line_end":1}"#,
+        );
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["error"]["code"], json!(codes::NOT_FOUND));
     }
@@ -1773,7 +1865,10 @@ mod tests {
         });
         let v = call("index_raw", &payload.to_string());
         assert_eq!(v["ok"], json!(true));
-        assert!(store::wait_until_ready("feat", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "feat",
+            std::time::Duration::from_secs(5)
+        ));
 
         // Keyword search pins the hits to the banana step. Its section starts
         // at line 6, so the boundary guarantees no hit chunk leaks lines from
@@ -1784,7 +1879,10 @@ mod tests {
         );
         assert_eq!(v["ok"], json!(true));
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert!(!hits.is_empty(), "keyword search must find the banana section");
+        assert!(
+            !hits.is_empty(),
+            "keyword search must find the banana section"
+        );
         for h in hits {
             assert_eq!(h["doc_id"], json!("f1"));
             assert!(
@@ -1834,7 +1932,10 @@ mod tests {
             "failed index_raw must not create the collection"
         );
         // …and the doc must not be readable.
-        let v = call("get_segment", r#"{"doc_id":"lx","line_start":1,"line_end":1}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"lx","line_start":1,"line_end":1}"#,
+        );
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["error"]["code"], json!(codes::NOT_FOUND));
     }
@@ -1864,7 +1965,10 @@ mod tests {
         });
         let v = call("index_raw", &payload.to_string());
         assert_eq!(v["ok"], json!(true));
-        assert!(store::wait_until_ready("fl", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "fl",
+            std::time::Duration::from_secs(5)
+        ));
 
         // The leading comment/tag (lines 5-6) must land in B's chunk. Search the
         // comment word and confirm the matching chunk's range starts at line 5
@@ -1875,7 +1979,10 @@ mod tests {
         let v = call("search", &q.to_string());
         assert_eq!(v["ok"], json!(true));
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert!(!hits.is_empty(), "the pulled comment must be searchable in B's chunk");
+        assert!(
+            !hits.is_empty(),
+            "the pulled comment must be searchable in B's chunk"
+        );
         assert!(
             hits.iter().any(|h| h["line_start"] == json!(5)),
             "B's chunk must start at the pulled comment line (5), got hits: {hits:?}"
@@ -1883,11 +1990,17 @@ mod tests {
 
         // Source purity: get_segment over B's scenario header (line 7) returns
         // exactly the source line, with NO prepended header text.
-        let v = call("get_segment", r#"{"doc_id":"fl1","line_start":7,"line_end":7}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"fl1","line_start":7,"line_end":7}"#,
+        );
         assert_eq!(v["ok"], json!(true));
         assert_eq!(v["result"]["text"], json!("Сценарий: B"));
         // And the full pulled chunk (lines 5-7) is exactly the source slice.
-        let v = call("get_segment", r#"{"doc_id":"fl1","line_start":5,"line_end":7}"#);
+        let v = call(
+            "get_segment",
+            r#"{"doc_id":"fl1","line_start":5,"line_end":7}"#,
+        );
         assert_eq!(
             v["result"]["text"],
             json!("# коммент B\n@smoke\nСценарий: B"),
@@ -1920,7 +2033,10 @@ mod tests {
             r#"{"collection":"c","doc_id":"noise","name":"x",
                 "segments":[{"text":"completely irrelevant banana smoothie"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -1943,7 +2059,10 @@ mod tests {
             r#"{"collection":"c","doc_id":"z","name":"z",
                 "segments":[{"text":"nothing relevant here"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
 
         let v = call(
             "search",
@@ -1994,7 +2113,10 @@ mod tests {
         let hits = v["result"]["hits"].as_array().unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h["doc_id"].as_str().unwrap()).collect();
         assert!(ids.contains(&"dwin"), "dense-strong doc must surface");
-        assert!(ids.contains(&"kwin"), "keyword-only-strong doc must surface");
+        assert!(
+            ids.contains(&"kwin"),
+            "keyword-only-strong doc must surface"
+        );
     }
 
     #[test]
@@ -2013,7 +2135,10 @@ mod tests {
             r#"{"collection":"c","doc_id":"ru1","name":"ru","meta":{"lang":"ru"},
                 "segments":[{"text":"shared keyword three"},{"text":"shared keyword four"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
 
         // keyword + meta filter (lang==en) → only en1's segments.
         let v = call(
@@ -2033,7 +2158,11 @@ mod tests {
             "search",
             r#"{"query":"shared keyword","collection":"c","mode":"keyword","k":1}"#,
         );
-        assert_eq!(v["result"]["hits"].as_array().unwrap().len(), 1, "k caps keyword");
+        assert_eq!(
+            v["result"]["hits"].as_array().unwrap().len(),
+            1,
+            "k caps keyword"
+        );
 
         // hybrid + max_per_doc:1 → at most one hit per doc.
         let v = call(
@@ -2045,7 +2174,10 @@ mod tests {
         for h in hits {
             *per_doc.entry(h["doc_id"].as_str().unwrap()).or_insert(0) += 1;
         }
-        assert!(per_doc.values().all(|&n| n <= 1), "hybrid must respect max_per_doc");
+        assert!(
+            per_doc.values().all(|&n| n <= 1),
+            "hybrid must respect max_per_doc"
+        );
     }
 
     // -- Stage 2: incremental delete ----------------------------------------
@@ -2065,19 +2197,30 @@ mod tests {
             "index_segments",
             r#"{"collection":"c","doc_id":"d2","name":"keep","segments":[{"text":"keep me around"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
 
         // Present in all three surfaces before the delete.
-        assert!(!call("grep", r#"{"pattern":"database","collection":"c"}"#)["result"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(!call("search", r#"{"query":"database connection","collection":"c","mode":"keyword","k":10}"#)["result"]["hits"]
+        assert!(
+            !call("grep", r#"{"pattern":"database","collection":"c"}"#)["result"]["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!call(
+            "search",
+            r#"{"query":"database connection","collection":"c","mode":"keyword","k":10}"#
+        )["result"]["hits"]
             .as_array()
             .unwrap()
             .is_empty());
         assert_eq!(
-            call("get_segment", r#"{"doc_id":"d1","line_start":1,"line_end":1}"#)["ok"],
+            call(
+                "get_segment",
+                r#"{"doc_id":"d1","line_start":1,"line_end":1}"#
+            )["ok"],
             json!(true)
         );
 
@@ -2087,26 +2230,44 @@ mod tests {
         assert_eq!(v["result"]["deleted"], json!(true));
         assert_eq!(v["result"]["collection"], json!("c"));
         assert!(v["result"]["removed_segments"].as_u64().unwrap() >= 1);
-        assert_eq!(v["result"]["collection_dropped"], json!(false), "d2 keeps it alive");
+        assert_eq!(
+            v["result"]["collection_dropped"],
+            json!(false),
+            "d2 keeps it alive"
+        );
 
         // Gone from grep, keyword search, and get_segment (now not_found).
-        assert!(call("grep", r#"{"pattern":"database","collection":"c"}"#)["result"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty(), "grep no longer finds the deleted doc");
-        assert!(call("search", r#"{"query":"database connection","collection":"c","mode":"keyword","k":10}"#)["result"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty(), "keyword search no longer finds the deleted doc");
-        let g = call("get_segment", r#"{"doc_id":"d1","line_start":1,"line_end":1}"#);
+        assert!(
+            call("grep", r#"{"pattern":"database","collection":"c"}"#)["result"]["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "grep no longer finds the deleted doc"
+        );
+        assert!(
+            call(
+                "search",
+                r#"{"query":"database connection","collection":"c","mode":"keyword","k":10}"#
+            )["result"]["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "keyword search no longer finds the deleted doc"
+        );
+        let g = call(
+            "get_segment",
+            r#"{"doc_id":"d1","line_start":1,"line_end":1}"#,
+        );
         assert_eq!(g["ok"], json!(false));
         assert_eq!(g["error"]["code"], json!(codes::NOT_FOUND));
 
         // d2 is untouched.
-        assert!(!call("grep", r#"{"pattern":"keep","collection":"c"}"#)["result"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            !call("grep", r#"{"pattern":"keep","collection":"c"}"#)["result"]["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2117,15 +2278,25 @@ mod tests {
             "index_segments",
             r#"{"collection":"solo","doc_id":"only","name":"n","segments":[{"text":"lonely doc"}]}"#,
         );
-        assert!(store::wait_until_ready("solo", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "solo",
+            std::time::Duration::from_secs(5)
+        ));
 
         let v = call("delete_document", r#"{"doc_id":"only"}"#);
         assert_eq!(v["result"]["deleted"], json!(true));
-        assert_eq!(v["result"]["collection_dropped"], json!(true), "last doc → drop collection");
+        assert_eq!(
+            v["result"]["collection_dropped"],
+            json!(true),
+            "last doc → drop collection"
+        );
 
         // The empty collection is no longer reported by stats.
         let s = call("stats", "");
-        assert!(s["result"]["collections"].get("solo").is_none(), "empty collection gone from stats");
+        assert!(
+            s["result"]["collections"].get("solo").is_none(),
+            "empty collection gone from stats"
+        );
     }
 
     #[test]
@@ -2151,7 +2322,10 @@ mod tests {
             "index_segments",
             r#"{"collection":"c","doc_id":"d2","name":"b","segments":[{"text":"three"}]}"#,
         );
-        assert!(store::wait_until_ready("c", std::time::Duration::from_secs(5)));
+        assert!(store::wait_until_ready(
+            "c",
+            std::time::Duration::from_secs(5)
+        ));
 
         let v = call("delete_collection", r#"{"collection":"c"}"#);
         assert_eq!(v["ok"], json!(true));
@@ -2160,7 +2334,10 @@ mod tests {
         assert_eq!(v["result"]["removed_segments"], json!(3));
 
         // The collection is gone: search and grep find nothing in it.
-        assert!(call("search", r#"{"query":"one two three","collection":"c","mode":"keyword","k":10}"#)["result"]["hits"]
+        assert!(call(
+            "search",
+            r#"{"query":"one two three","collection":"c","mode":"keyword","k":10}"#
+        )["result"]["hits"]
             .as_array()
             .unwrap()
             .is_empty());
@@ -2203,7 +2380,10 @@ mod tests {
         // logs and falls back to CPU automatically, so this MUST NOT crash either
         // way. With the feature on, e5-small loads at dim 384. The mock test
         // suite never passes `model`, so it stays at dim 64.
-        let v = call("configure", r#"{"model":"multilingual-e5-small","device":"auto"}"#);
+        let v = call(
+            "configure",
+            r#"{"model":"multilingual-e5-small","device":"auto"}"#,
+        );
         assert_eq!(v["ok"], json!(true), "configure failed: {v}");
         // The chosen device is echoed back verbatim (the EP selection — and any
         // DirectML→CPU fallback — happens inside ort and is transparent here).
@@ -2250,7 +2430,11 @@ mod tests {
         assert_eq!(v["ok"], json!(true), "search failed: {v}");
         assert_eq!(v["result"]["partial"], json!(false));
         let hits = v["result"]["hits"].as_array().unwrap();
-        assert!(hits.len() >= 3, "expected all three docs scored, got {}", hits.len());
+        assert!(
+            hits.len() >= 3,
+            "expected all three docs scored, got {}",
+            hits.len()
+        );
 
         // Map doc_id -> score and assert both contracts beat the cat.
         let mut score_of = std::collections::HashMap::new();
@@ -2272,7 +2456,10 @@ mod tests {
 
         // The top hit is one of the two contracts (not the cat).
         let top = hits[0]["doc_id"].as_str().unwrap();
-        assert!(top == "ru" || top == "en", "top hit must be a contract, got '{top}'");
+        assert!(
+            top == "ru" || top == "en",
+            "top hit must be a contract, got '{top}'"
+        );
 
         // dim is surfaced as 384 in stats too.
         let s = call("stats", "");
@@ -2292,8 +2479,7 @@ mod tests {
     fn fastembed_builtin_downloads_into_cache_dir() {
         let _g = e2e_guard();
 
-        let cache =
-            std::env::temp_dir().join(format!("rcore-cache-test-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("rcore-cache-test-{}", std::process::id()));
         // Hermetic: start from an empty directory so "files appeared" below is
         // meaningful even if a previous run with this PID left residue behind.
         let _ = std::fs::remove_dir_all(&cache);

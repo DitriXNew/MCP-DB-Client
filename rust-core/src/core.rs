@@ -42,7 +42,9 @@ use std::thread::JoinHandle;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::embed::{dot, Embedder, MockEmbedder};
+#[cfg(test)]
+use crate::embed::MockEmbedder;
+use crate::embed::{dot, Embedder};
 use crate::filter::MetaFilter;
 
 // ===========================================================================
@@ -219,12 +221,8 @@ pub fn validate_model_name(name: &str) -> Result<(), String> {
 
 /// Echo of the knobs passed to `configure`.
 ///
-/// Embedder selection (see [`configure`]): a real fastembed model is built only
-/// when the `fastembed` feature is compiled in AND the caller asked for it —
-/// either by naming a built-in `model` (e.g. `"multilingual-e5-small"`) or by
-/// supplying a non-empty `model_path` (offline files). Otherwise a
-/// [`MockEmbedder`] is used (the default for the test suite and any build
-/// without the feature).
+/// Production uses fastembed; absent model/path selects the default real model.
+/// Only unit tests can configure a mock.
 #[derive(Clone, Default)]
 pub struct Config {
     /// Built-in model name, one of [`SUPPORTED_MODEL_NAMES`] (case-insensitive;
@@ -301,8 +299,7 @@ struct Worker {
 pub struct Core {
     /// Whether `configure` has been called.
     pub configured: bool,
-    /// The active embedder (mock for this slice). `None` until configured;
-    /// ingest auto-configures with a default mock if needed.
+    /// The active embedder; `None` until configured in production.
     pub embedder: Option<Arc<dyn Embedder>>,
     /// Echoed config from the last `configure`.
     pub config: Config,
@@ -391,6 +388,7 @@ pub struct ConfigureResult {
 /// caller named a built-in `model` or supplied a non-empty `model_path`. When
 /// false (the default, including the whole mock test suite) we build a
 /// [`MockEmbedder`].
+#[cfg(test)]
 fn wants_real_embedder(config: &Config) -> bool {
     let named_model = config
         .model
@@ -405,29 +403,11 @@ fn wants_real_embedder(config: &Config) -> bool {
     named_model || has_path
 }
 
-/// Build the embedder this config selects, returning it as `Arc<dyn Embedder>`.
-///
-/// Selection:
-///   * default (no `model` / `model_path`, or feature off) → [`MockEmbedder`]
-///     (dim 64) — keeps the test suite and any no-feature build mock-only;
-///   * `fastembed` feature on AND a real model requested → [`FastEmbedder`]:
-///     a non-empty `model_path` loads local files (offline); otherwise the
-///     built-in `model` name (one of [`SUPPORTED_MODEL_NAMES`], resolved by
-///     `fastembed_embedder::resolve_model`; empty ⇒ [`DEFAULT_MODEL`]) is
-///     downloaded/loaded from the HuggingFace cache — rooted at
-///     `config.cache_dir` when given, else fastembed's default location.
-///
-/// If the real model fails to load (e.g. offline with a cold cache, or
-/// onnxruntime cannot be loaded) we **fall back to the mock** rather than
-/// leaving the core unconfigured — this keeps the FFI boundary well-defined and
-/// non-fatal. An *unknown model name* is normally rejected with a structural
-/// `bad_model` error by the dispatcher BEFORE `configure` runs; a direct core
-/// caller that skips that validation gets the same mock fallback here. Returns
-/// `(embedder, real_in_effect)` so the caller can echo whether the real path is
-/// actually active.
-fn build_embedder(config: &Config) -> (Arc<dyn Embedder>, bool) {
+/// Build the requested backend. Only unit tests use the mock.
+fn build_embedder(config: &Config) -> Result<Arc<dyn Embedder>, String> {
+    #[cfg(test)]
     if !wants_real_embedder(config) {
-        return (Arc::new(MockEmbedder::new()), false);
+        return Ok(Arc::new(MockEmbedder::new()));
     }
 
     #[cfg(feature = "fastembed")]
@@ -442,12 +422,20 @@ fn build_embedder(config: &Config) -> (Arc<dyn Embedder>, bool) {
             "dml" | "directml" => Device::DirectML,
             _ => Device::Auto, // "auto" and any unrecognized value.
         };
+        #[cfg(not(windows))]
+        if device == Device::DirectML {
+            return Err("DirectML is supported only on Windows".into());
+        }
         // Prefer local files when a path is given (offline); else the built-in,
         // resolved from the whitelisted `model` name (empty ⇒ default) and
         // cached under `cache_dir` when one was given. `intra_threads` tunes the
         // ONNX session pools (see `tunings`): query runs on a small CPU pool,
         // bulk gets the configured device + remaining cores.
-        let built = match config.model_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        let built = match config
+            .model_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
             Some(path) => {
                 FastEmbedder::new_local(path, device, config.intra_threads, config.embed_workers)
             }
@@ -461,35 +449,19 @@ fn build_embedder(config: &Config) -> (Arc<dyn Embedder>, bool) {
                 )
             }),
         };
-        match built {
-            Ok(fe) => return (Arc::new(fe), true),
-            Err(_e) => {
-                // Real model unavailable → degrade to mock (non-fatal). The
-                // dim then reverts to the mock's, which `stats` reports.
-                return (Arc::new(MockEmbedder::new()), false);
-            }
-        }
+        built.map(|fe| Arc::new(fe) as Arc<dyn Embedder>)
     }
 
-    // Feature not compiled in: a real request falls back to the mock. (The C++
-    // build that needs the real model compiles with `--features fastembed`.)
     #[cfg(not(feature = "fastembed"))]
     {
-        (Arc::new(MockEmbedder::new()), false)
+        let _ = config;
+        Err("real embedding backend was not compiled in".into())
     }
 }
 
-/// Apply a `configure` request. Idempotent. If a different-dim embedder is
-/// chosen while data is already indexed, the index is reset (old vectors live in
-/// a different space and are invalid) — this is what handles the 64↔384 switch
-/// between the mock and the real e5 model.
-///
-/// The embedder is chosen by [`build_embedder`]: a [`MockEmbedder`] by default
-/// (and for any build without the `fastembed` feature), or a real
-/// [`FastEmbedder`] when the feature is on and the caller asked for a real model
-/// via `model` / `model_path`.
-pub fn configure(core: &mut Core, config: Config) -> ConfigureResult {
-    let (new_embedder, _real) = build_embedder(&config);
+/// Configure the requested model; leave existing state untouched if loading fails.
+pub fn configure(core: &mut Core, config: Config) -> Result<ConfigureResult, String> {
+    let new_embedder = build_embedder(&config)?;
     let new_dim = new_embedder.dim();
 
     // If we already had an embedder of a different dim AND there is indexed
@@ -514,21 +486,20 @@ pub fn configure(core: &mut Core, config: Config) -> ConfigureResult {
     core.configured = true;
     core.progress.1.notify_all();
 
-    ConfigureResult {
+    Ok(ConfigureResult {
         dim: new_dim,
         reset_due_to_dim_change,
-    }
+    })
 }
 
-/// Ensure an embedder exists, auto-configuring a default mock if `configure` was
-/// never called. Returns the embedder handle. Keeps ingest usable without a
-/// mandatory explicit configure step (the dim is then the mock default).
-fn ensure_embedder(core: &mut Core) -> Arc<dyn Embedder> {
+/// Tests can ingest without an explicit model configuration.
+fn ensure_embedder(core: &mut Core) {
+    #[cfg(test)]
     if core.embedder.is_none() {
         core.embedder = Some(Arc::new(MockEmbedder::new()));
-        // Do NOT flip `configured` — that flag tracks an explicit configure.
     }
-    Arc::clone(core.embedder.as_ref().expect("just set"))
+    #[cfg(not(test))]
+    let _ = core;
 }
 
 // ===========================================================================
@@ -647,7 +618,7 @@ pub fn prepare_index(req: IndexRequest) -> PreparedIndex {
 /// Blank-text segments were counted as `skipped` during prepare (they never get
 /// embedded) so they don't keep the collection in Building forever.
 pub fn commit_index(core: &mut Core, prepared: PreparedIndex) -> AcceptResult {
-    let _embedder = ensure_embedder(core);
+    ensure_embedder(core);
 
     let PreparedIndex {
         collection,
@@ -851,7 +822,11 @@ fn spawn_worker(progress: Arc<(Mutex<()>, Condvar)>, workers: usize) -> Worker {
 /// index lock, then applies under a short lock. Exits on `Stop` or when the
 /// sender is dropped. `slot` is this thread's stable spawn index, used to pin
 /// it to one embedder session (see [`spawn_worker`]).
-fn worker_loop(slot: usize, rx: Arc<Mutex<Receiver<WorkerMsg>>>, progress: Arc<(Mutex<()>, Condvar)>) {
+fn worker_loop(
+    slot: usize,
+    rx: Arc<Mutex<Receiver<WorkerMsg>>>,
+    progress: Arc<(Mutex<()>, Condvar)>,
+) {
     loop {
         // Hold the receiver lock ONLY for the dequeue; a poisoned lock or a
         // dropped/closed sender ends this thread.
@@ -878,7 +853,7 @@ fn worker_loop(slot: usize, rx: Arc<Mutex<Receiver<WorkerMsg>>>, progress: Arc<(
                     None => {
                         // No embedder (e.g. reset mid-flight) — apply with the
                         // collection still bookkept so it doesn't hang Building.
-                        apply_job(job, None);
+                        apply_job(job, Some(Vec::new()));
                         notify(&progress);
                         continue;
                     }
@@ -946,11 +921,8 @@ fn apply_job(job: EmbedJob, vectors: Option<Vec<Vec<f32>>>) {
             // Index this doc's current segments by id for an O(1) lookup, so a
             // re-ingest that shuffled/replaced segments still fills correctly and
             // stale ids from a superseded generation are simply absent.
-            let mut by_id: HashMap<u64, &mut Segment> = doc
-                .segments
-                .iter_mut()
-                .map(|s| (s.segment_id, s))
-                .collect();
+            let mut by_id: HashMap<u64, &mut Segment> =
+                doc.segments.iter_mut().map(|s| (s.segment_id, s)).collect();
 
             for (i, &sid) in segment_ids.iter().enumerate() {
                 // Blank text was marked skip at accept; leave vector None.
@@ -1381,20 +1353,20 @@ pub fn prepare_index_raw(
     // pull leads into or prepend a header to); we still compile lead defensively
     // so an invalid lead pattern is reported even if boundary is absent.
     let boundary: Option<Regex> = match req.boundary_regex.as_deref().filter(|s| !s.is_empty()) {
-        Some(pat) => {
-            Some(Regex::new(pat).map_err(|e| RawIndexError::BadPattern(e.to_string()))?)
-        }
+        Some(pat) => Some(Regex::new(pat).map_err(|e| RawIndexError::BadPattern(e.to_string()))?),
         None => None,
     };
     let lead: Option<Regex> = match req.boundary_lead_regex.as_deref().filter(|s| !s.is_empty()) {
-        Some(pat) => {
-            Some(Regex::new(pat).map_err(|e| RawIndexError::BadPattern(e.to_string()))?)
-        }
+        Some(pat) => Some(Regex::new(pat).map_err(|e| RawIndexError::BadPattern(e.to_string()))?),
         None => None,
     };
     // The lead pull only fires alongside a boundary regex; drop it otherwise so
     // the chunker stays byte-identical when no boundaries exist.
-    let lead_for_chunk = if boundary.is_some() { lead.as_ref() } else { None };
+    let lead_for_chunk = if boundary.is_some() {
+        lead.as_ref()
+    } else {
+        None
+    };
 
     // (1) Normalize newlines once, up front. Everything downstream — offsets,
     // chunk line numbers, stored text — is in terms of this LF-only text.
@@ -1471,10 +1443,7 @@ pub fn prepare_index_raw(
         // themselves (line_end < first_boundary_line) keep their embed text
         // unchanged. After prepending, clamp the whole thing to cfg.max_tokens
         // so the combined text still fits the model budget.
-        let embed_text = if !is_blank
-            && prepend_on
-            && chunk.line_end >= first_boundary_line
-        {
+        let embed_text = if !is_blank && prepend_on && chunk.line_end >= first_boundary_line {
             let combined = format!("{header_capped}\n{embed_full}");
             truncate_to_tokens(&combined, cfg.max_tokens)
         } else if is_blank {
@@ -1519,7 +1488,7 @@ pub fn prepare_index_raw(
 /// Returns immediately; embedding happens off-thread, exactly like
 /// `index_segments`. The doc is greppable and `get_segment`-able right away.
 pub fn commit_index_raw(core: &mut Core, prepared: PreparedRawIndex) -> RawAcceptResult {
-    let _embedder = ensure_embedder(core);
+    ensure_embedder(core);
 
     let PreparedRawIndex {
         collection,
@@ -1668,7 +1637,10 @@ pub struct GetSegmentResult {
 ///
 /// Errors: an unknown `doc_id` → [`GetSegmentError::NotFound`]; a document with
 /// no offset table (atomic `index_segments` record) → [`GetSegmentError::NoLineIndex`].
-pub fn get_segment(core: &Core, req: &GetSegmentRequest) -> Result<GetSegmentResult, GetSegmentError> {
+pub fn get_segment(
+    core: &Core,
+    req: &GetSegmentRequest,
+) -> Result<GetSegmentResult, GetSegmentError> {
     // Find the doc across all collections (doc_id is unique per ingest path; the
     // first match wins). We scan collections because doc_id is the addressing
     // key and the caller doesn't pass a collection here.
@@ -1809,6 +1781,8 @@ pub struct Hit {
 pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub partial: bool,
+    pub error: Option<String>,
+    pub degraded: bool,
 }
 
 /// Standard Reciprocal-Rank-Fusion constant. The canonical value from the RRF
@@ -1982,12 +1956,24 @@ fn top_k_scored(mut scored: Vec<Scored>, k: usize) -> Vec<Scored> {
 ///
 /// Segments without a vector (not embedded yet, or skipped) are ignored — dense
 /// is the only channel that needs vectors.
-fn dense_channel<'a>(core: &'a Core, req: &SearchRequest, apply_min: bool) -> (Vec<Scored<'a>>, bool) {
+fn dense_channel<'a>(
+    core: &'a Core,
+    req: &SearchRequest,
+    apply_min: bool,
+) -> Result<(Vec<Scored<'a>>, bool), String> {
     let embedder = match core.embedder.as_ref() {
         Some(e) => e,
-        None => return (Vec::new(), false),
+        None => return Err("embedding model is not configured".into()),
     };
     let qvec = embedder.embed_query(&req.query);
+    if qvec.len() != embedder.dim()
+        || qvec.iter().any(|x| !x.is_finite())
+        || qvec.iter().all(|&x| x == 0.0)
+    {
+        return Err(embedder
+            .last_error()
+            .unwrap_or_else(|| "invalid query embedding".into()));
+    }
 
     let mut partial = false;
     let mut scored: Vec<Scored> = Vec::new();
@@ -2028,7 +2014,7 @@ fn dense_channel<'a>(core: &'a Core, req: &SearchRequest, apply_min: bool) -> (V
             }
         }
     }
-    (scored, partial)
+    Ok((scored, partial))
 }
 
 /// Keyword channel: full lexical scan over stored segment **text** — no vectors
@@ -2136,7 +2122,12 @@ fn rrf_fuse<'a>(mut dense: Vec<Scored<'a>>, mut keyword: Vec<Scored<'a>>) -> Vec
 /// sort). With `max_per_doc`, capping needs the ranked superset, so we sort the
 /// (lightweight) refs once and walk them applying the per-doc cap and the `k`
 /// limit — identical semantics to the previous `limit_hits`.
-fn finalize(scored: Vec<Scored>, k: usize, max_per_doc: Option<usize>, include_text: bool) -> Vec<Hit> {
+fn finalize(
+    scored: Vec<Scored>,
+    k: usize,
+    max_per_doc: Option<usize>,
+    include_text: bool,
+) -> Vec<Hit> {
     let selected: Vec<Scored> = match max_per_doc {
         None => top_k_scored(scored, k),
         Some(max_per_doc) => {
@@ -2175,7 +2166,17 @@ fn finalize(scored: Vec<Scored>, k: usize, max_per_doc: Option<usize>, include_t
 /// text, which is present the instant a doc is accepted.
 pub fn search(core: &Core, req: SearchRequest) -> SearchResult {
     let (scored, partial) = match req.mode {
-        SearchMode::Dense => dense_channel(core, &req, true),
+        SearchMode::Dense => match dense_channel(core, &req, true) {
+            Ok(result) => result,
+            Err(error) => {
+                return SearchResult {
+                    hits: vec![],
+                    partial: false,
+                    error: Some(error),
+                    degraded: false,
+                }
+            }
+        },
         SearchMode::Keyword => {
             // Keyword reads only text → never partial, works while Building.
             (keyword_channel(core, &req, true), false)
@@ -2184,7 +2185,22 @@ pub fn search(core: &Core, req: SearchRequest) -> SearchResult {
             // Run both channels WITHOUT each one's own min_score (we want the
             // full rank lists as fusion input), fuse with RRF, then apply
             // min_score as a floor on the fused score below.
-            let (dense, partial) = dense_channel(core, &req, false);
+            let (dense, partial) = match dense_channel(core, &req, false) {
+                Ok(result) => result,
+                Err(error) => {
+                    return SearchResult {
+                        hits: finalize(
+                            keyword_channel(core, &req, true),
+                            req.k,
+                            req.max_per_doc,
+                            req.include_text,
+                        ),
+                        partial: false,
+                        error: Some(error),
+                        degraded: true,
+                    }
+                }
+            };
             let keyword = keyword_channel(core, &req, false);
             let mut fused = rrf_fuse(dense, keyword);
             if let Some(min) = req.min_score {
@@ -2195,7 +2211,12 @@ pub fn search(core: &Core, req: SearchRequest) -> SearchResult {
     };
 
     let hits = finalize(scored, req.k, req.max_per_doc, req.include_text);
-    SearchResult { hits, partial }
+    SearchResult {
+        hits,
+        partial,
+        error: None,
+        degraded: false,
+    }
 }
 
 // ===========================================================================
@@ -2574,7 +2595,7 @@ mod tests {
     fn configure_sets_dim() {
         let _g = test_lock();
         let mut c = CORE.write().unwrap();
-        let res = configure(&mut c, Config::default());
+        let res = configure(&mut c, Config::default()).unwrap();
         assert_eq!(res.dim, MockEmbedder::DEFAULT_DIM);
         assert!(c.configured);
         assert!(!res.reset_due_to_dim_change);
@@ -2587,7 +2608,10 @@ mod tests {
         {
             let mut c = CORE.write().unwrap();
             c.embedder = Some(Arc::new(MockEmbedder::with_dim(8)));
-            let coll = c.collections.entry("k".to_string()).or_insert_with(Collection::new);
+            let coll = c
+                .collections
+                .entry("k".to_string())
+                .or_insert_with(Collection::new);
             coll.text_ready = true;
             coll.docs.insert(
                 "d1".to_string(),
@@ -2602,15 +2626,25 @@ mod tests {
             );
         }
         let mut c = CORE.write().unwrap();
-        let res = configure(&mut c, Config::default());
-        assert!(res.reset_due_to_dim_change, "dim 8 → 64 with data must reset");
-        assert!(c.collections.is_empty(), "index must be cleared on dim change");
+        let res = configure(&mut c, Config::default()).unwrap();
+        assert!(
+            res.reset_due_to_dim_change,
+            "dim 8 → 64 with data must reset"
+        );
+        assert!(
+            c.collections.is_empty(),
+            "index must be cleared on dim change"
+        );
     }
 
     #[test]
     fn index_returns_immediately_then_becomes_ready() {
         let _g = test_lock();
-        index("docs", "d1", &["semantic search over vectors", "another segment here"]);
+        index(
+            "docs",
+            "d1",
+            &["semantic search over vectors", "another segment here"],
+        );
         // Right after accept the collection exists and is Building.
         {
             let c = CORE.read().unwrap();
@@ -2852,7 +2886,10 @@ mod tests {
         {
             let mut c = CORE.write().unwrap();
             c.embedder = Some(Arc::new(MockEmbedder::new()));
-            let coll = c.collections.entry("docs".to_string()).or_insert_with(Collection::new);
+            let coll = c
+                .collections
+                .entry("docs".to_string())
+                .or_insert_with(Collection::new);
             coll.text_ready = true;
             coll.vector_status = VectorStatus::Building;
             coll.pending_jobs = 1;
@@ -2871,7 +2908,10 @@ mod tests {
                 filter: MetaFilter::default(),
             },
         );
-        assert!(res.partial, "search over a Building collection must be partial");
+        assert!(
+            res.partial,
+            "search over a Building collection must be partial"
+        );
     }
 
     #[test]
@@ -3064,7 +3104,10 @@ mod tests {
         shutdown();
         let c = CORE.read().unwrap();
         assert!(c.worker.is_none(), "shutdown takes the live pool");
-        assert!(c.retired_workers.is_empty(), "shutdown joins retired threads");
+        assert!(
+            c.retired_workers.is_empty(),
+            "shutdown joins retired threads"
+        );
         assert_eq!(
             c.collections.get("rz1").unwrap().vector_status,
             VectorStatus::Ready,
@@ -3104,7 +3147,7 @@ mod tests {
         let text = "ab\ncde\nf";
         let off = build_line_offsets(text);
         assert_eq!(off, vec![0, 3, 7]); // "ab\n"=0..3, "cde\n"=3..7, "f"=7
-        // A trailing newline yields a final empty line with its own offset.
+                                        // A trailing newline yields a final empty line with its own offset.
         let text2 = "ab\ncd\n";
         let off2 = build_line_offsets(text2);
         assert_eq!(off2, vec![0, 3, 6]); // last (empty) line starts at len()
@@ -3154,8 +3197,15 @@ mod tests {
         assert_eq!(oversized.len(), 1, "exactly one oversized chunk");
         let o = oversized[0];
         assert_eq!(o.line_start, o.line_end, "oversized chunk is a single line");
-        assert!(o.text.starts_with("tok"), "oversized chunk holds the whole line");
-        assert_eq!(o.text, huge.trim(), "stored oversized text is the full line");
+        assert!(
+            o.text.starts_with("tok"),
+            "oversized chunk holds the whole line"
+        );
+        assert_eq!(
+            o.text,
+            huge.trim(),
+            "stored oversized text is the full line"
+        );
     }
 
     #[test]
@@ -3242,7 +3292,10 @@ mod tests {
 
         // The big section spans lines 1..=9; it must split…
         let in_big: Vec<&Chunk> = chunks.iter().filter(|c| c.line_end <= 9).collect();
-        assert!(in_big.len() >= 2, "oversized section must split into multiple chunks");
+        assert!(
+            in_big.len() >= 2,
+            "oversized section must split into multiple chunks"
+        );
         // …with the normal overlap INSIDE the section: each next chunk starts
         // no later than the previous chunk's last line.
         for w in in_big.windows(2) {
@@ -3276,8 +3329,7 @@ mod tests {
         // overlap 1, as produced by the original greedy packing.
         let text = "l1\nl2\nl3\nl4\nl5\nl6";
         let chunks = chunk_text(text, &cfg(3, 100, 1), None, None);
-        let ranges: Vec<(u64, u64)> =
-            chunks.iter().map(|c| (c.line_start, c.line_end)).collect();
+        let ranges: Vec<(u64, u64)> = chunks.iter().map(|c| (c.line_start, c.line_end)).collect();
         assert_eq!(ranges, vec![(1, 3), (3, 5), (5, 6), (6, 6)]);
         // A regex that matches no line is equally inert.
         let re = Regex::new("^Сценарий:").unwrap();
@@ -3620,11 +3672,7 @@ mod tests {
         assert!(!id.is_empty(), "auto doc_id must be returned");
         let c = CORE.read().unwrap();
         assert!(
-            c.collections
-                .get("docs")
-                .unwrap()
-                .docs
-                .contains_key(&id),
+            c.collections.get("docs").unwrap().docs.contains_key(&id),
             "auto-assigned doc is addressable by the returned id"
         );
     }
@@ -3672,7 +3720,10 @@ mod tests {
         let one_rep = keyword_score(&token_multiset("alpha alpha alpha"), &q);
         // No query term → not a hit.
         let none = keyword_score(&token_multiset("gamma delta"), &q);
-        assert!(both > one_rep, "more distinct terms must outrank repetition");
+        assert!(
+            both > one_rep,
+            "more distinct terms must outrank repetition"
+        );
         assert!(one_rep > 0.0, "a present term is a hit");
         assert_eq!(none, 0.0, "no shared term → zero (non-hit)");
         // Whole-token match only: "alph" must not match inside "alpha".
@@ -3694,7 +3745,12 @@ mod tests {
 
     /// Build a `SearchRequest` with the given mode/min_score, scoped to a
     /// collection, k large, no per-doc cap, no meta filter.
-    fn sreq(query: &str, collection: Option<&str>, mode: SearchMode, min_score: Option<f32>) -> SearchRequest {
+    fn sreq(
+        query: &str,
+        collection: Option<&str>,
+        mode: SearchMode,
+        min_score: Option<f32>,
+    ) -> SearchRequest {
         SearchRequest {
             query: query.to_string(),
             collection: collection.map(String::from),
@@ -3721,17 +3777,29 @@ mod tests {
                     doc_id: "k1".to_string(),
                     name: "n".to_string(),
                     meta: json!({}),
-                    segments: vec![seg("the exact sku ABC-123 lives here"), seg("unrelated prose")],
+                    segments: vec![
+                        seg("the exact sku ABC-123 lives here"),
+                        seg("unrelated prose"),
+                    ],
                     description: None,
                 },
             );
             let coll = c.collections.get("docs").unwrap();
             assert_eq!(coll.vector_status, VectorStatus::Building);
-            assert!(coll.docs.get("k1").unwrap().segments.iter().all(|s| s.vector.is_none()));
+            assert!(coll
+                .docs
+                .get("k1")
+                .unwrap()
+                .segments
+                .iter()
+                .all(|s| s.vector.is_none()));
             // Keyword search reads only text → must find the sku segment now.
             search(&c, sreq("ABC-123", Some("docs"), SearchMode::Keyword, None))
         };
-        assert!(!res.partial, "keyword never reports partial (reads no vectors)");
+        assert!(
+            !res.partial,
+            "keyword never reports partial (reads no vectors)"
+        );
         assert!(!res.hits.is_empty(), "keyword must work while Building");
         assert_eq!(res.hits[0].doc_id, "k1");
         assert!(res.hits[0].text.contains("ABC-123"));
@@ -3744,7 +3812,11 @@ mod tests {
         //       exact id token.
         // kwin: contains the exact identifier token (keyword-strong) but little
         //       semantic overlap with the rest of the query.
-        index("docs", "dwin", &["database connection pooling and tuning guide"]);
+        index(
+            "docs",
+            "dwin",
+            &["database connection pooling and tuning guide"],
+        );
         index("docs", "kwin", &["sku7701234567 inventory record"]);
         index("docs", "noise", &["completely irrelevant banana smoothie"]);
         assert!(wait_until_ready("docs", Duration::from_secs(5)));
@@ -3753,11 +3825,22 @@ mod tests {
         // (favors kwin in keyword). RRF must surface BOTH above the noise doc.
         let res = search(
             &c,
-            sreq("database connection sku7701234567", Some("docs"), SearchMode::Hybrid, None),
+            sreq(
+                "database connection sku7701234567",
+                Some("docs"),
+                SearchMode::Hybrid,
+                None,
+            ),
         );
         let ids: Vec<&str> = res.hits.iter().map(|h| h.doc_id.as_str()).collect();
-        assert!(ids.contains(&"dwin"), "dense-strong doc must surface via RRF");
-        assert!(ids.contains(&"kwin"), "keyword-strong doc must surface via RRF");
+        assert!(
+            ids.contains(&"dwin"),
+            "dense-strong doc must surface via RRF"
+        );
+        assert!(
+            ids.contains(&"kwin"),
+            "keyword-strong doc must surface via RRF"
+        );
         // The keyword-only-strong doc (kwin) must rank ABOVE the noise doc, which
         // pure dense might otherwise have ordered ahead of it.
         let pos = |id: &str| ids.iter().position(|x| *x == id);
