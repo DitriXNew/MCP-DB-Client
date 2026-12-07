@@ -197,8 +197,9 @@ same setup. Every CPU sample was 100% before configure and before timing.
 Micro-batch 4 met the numerical gate with zero component difference on the
 200-document sample, but was 0.88× singleton in the first cycle and 2.87×
 in the second. No reliable speed advantage; do not make it the default.
-The generic protocol default is one session, four threads, singleton
-inference, for conservative RAM usage and arbitrary local models.
+At the time of this measurement (7c7ba4e), the generic protocol default was
+one session, four threads, singleton inference. The thread rule has since
+changed; see the second-review measurements below.
 
 Recommended **USER2 bulk config on this 12-logical-CPU VM**, given sufficient
 RAM: rowwise int8, sessions=4, intra_threads=2, micro_batch=1,
@@ -255,3 +256,117 @@ retrieval relevance and Java supervision/integration remain external gates.
 Final Windows package input DirectML.dll follows the ORT symlink to
 18,527,776 actual bytes; CI materializes those bytes into the ZIP staging
 directory. No commits or pushes.
+
+## Second review of 7c7ba4e — bounded threads and transport
+
+Same 12-logical-CPU Windows VM, CPU only, rowwise int8, 256 dimensions,
+singleton inference, max length 512. The new default is one session and
+max(1, floor(available_parallelism / 2)) intra-op threads per session
+(six here); tokenizers parallelism is disabled. The explicit USER2 bulk
+configuration is still four sessions × two threads.
+
+For this follow-up, sample 48 real BSL method bodies from this checkout
+(seed 1129), warm with 16 then send chunks of 32. Alternating order by
+round, same documents and prefixes per run. CPU percentages are whole
+machine usage over 0.5 s, before process startup and again after warmup,
+immediately before timing. Load changed substantially during the runs.
+The pre-fix binary was copied from the 7c7ba4e release output before building.
+
+| Round/order | Config | CPU before % | CPU before timing % | Seconds | Docs/s |
+|---|---|---:|---:|---:|---:|
+| 1/1 | new default (1×6) | 99.2 | 99.0 | 15.687 | 3.060 |
+| 1/2 | new 4×2 | 23.0 | 11.2 | 6.457 | 7.434 |
+| 1/3 | old 4×2 | 12.1 | 10.5 | 6.346 | 7.564 |
+| 2/1 | old 4×2 | 5.2 | 9.6 | 6.287 | 7.635 |
+| 2/2 | new 4×2 | 13.0 | 17.5 | 6.425 | 7.471 |
+| 2/3 | new default (1×6) | 13.3 | 9.9 | 11.582 | 4.144 |
+| 3/1 | new default (1×6) | 21.1 | 44.0 | 12.212 | 3.931 |
+| 3/2 | new 4×2 | 24.0 | 27.6 | 7.903 | 6.074 |
+| 3/3 | old 4×2 | 38.3 | 36.4 | 7.585 | 6.328 |
+
+| Config | Median docs/s | Range |
+|---|---:|---:|
+| New default | 3.931 | 3.060–4.144 |
+| New 4×2 | 7.434 | 6.074–7.471 |
+| Old 4×2 | 7.564 | 6.328–7.635 |
+
+The default retains the conservative one-model RAM budget, not peak
+bulk throughput. The new 4×2 median is 1.7% below the old 4×2 median,
+small compared with the load-associated trial spread. These data do not
+establish a material throughput regression or prove strict no-regression;
+do not claim an isolated speedup. Both document and query vectors for
+16 sampled texts are byte-identical for 4×2 vs 1×4 and for 4×2 alone vs mixed.
+
+Reproduce (standard-library Python; optional `--harness` uses Jet):
+
+```sh
+python -B tools/check_session_identity.py <new-binary> <model-dir> --count 48 --rounds 3 --baseline <old-binary>
+```
+
+### Second-review build receipt (Windows x86_64)
+
+| Command / condition | Result |
+|---|---|
+| `cargo test --locked --offline` | 117 passed (107 library + 5 sidecar + 5 process), 1 pre-existing ignored |
+| `cargo test --release --locked --offline --features sidecar-model --bin rcore-sidecar --test sidecar_process` with USER2 model dir | 12 passed (6 sidecar + 6 process), 0 ignored |
+| `cargo test --release --locked --offline --features fastembed` with USER2 model dir | 125 passed (113 library + 6 sidecar + 6 process), 2 pre-existing ignored |
+| `cargo build --release --locked --offline --features sidecar-model --bin rcore-sidecar` | Passed, Windows x86_64 release binary |
+| Linux ABI check (workflow Bash with synthetic objdump/ldd output) | Baseline accepted; all four over-limit ABI versions and forbidden libssl dependency rejected |
+
+The live Linux ELF ABI/parent-PID/package checks remain CI gates: this Windows
+VM has no WSL distribution installed. Both platform CI jobs extract their
+actual archive and run the tiny Gather-model smoke (three replies:
+info, configure, embed) before publishing a workflow artifact.
+
+Local Windows package: 23,872,000-byte EXE plus 18,527,776-byte DirectML.dll,
+17,598,858-byte ZIP. Both the tiny fixture and the real USER2 model
+passed info/configure/embed on the extracted EXE.
+
+### Repeat on the final extracted Windows package
+
+Same 48-document input, two more alternating rounds after the final
+validation changes and Windows build. The operating-system thread count
+is sampled while the process is idle following the warmup request.
+
+| Round/order | Config | CPU before % | CPU before timing % | Idle threads | Docs/s |
+|---|---|---:|---:|---:|---:|
+| 1/1 | new default (1×6) | 12.5 | 20.6 | 9 | 3.996 |
+| 1/2 | new 4×2 | 37.0 | 16.5 | 8 | 6.317 |
+| 1/3 | old 4×2 | 47.7 | 23.4 | 20 | 7.316 |
+| 2/1 | old 4×2 | 31.0 | 34.5 | 20 | 6.159 |
+| 2/2 | new 4×2 | 54.4 | 51.6 | 8 | 5.728 |
+| 2/3 | new default (1×6) | 57.3 | 43.9 | 9 | 3.840 |
+
+Medians: 3.918 (default), 6.023 (new 4×2), 6.738 (old 4×2).
+Disabling tokenizer parallelism removes twelve idle threads from the
+4×2 process on this machine. The fresh-process repetition has a 10.6%
+lower new 4×2 median under variable concurrent load, so it does not
+prove no throughput loss. The identity probe passed again for both roles.
+
+### Warm resident before/after 4×2 comparison
+
+To reduce startup/load variability, keep both processes resident, warm
+each with the same 16 documents, and alternate which process embeds
+the 48-document sample. Neither process embeds concurrently with the
+other; CPU load is sampled immediately before every timed run.
+
+| Pair/order | Config | CPU before % | Idle threads | Docs/s |
+|---|---|---:|---:|---:|
+| 1/1 | new 4×2 | 31.5 | 8 | 7.147 |
+| 1/2 | old 4×2 | 24.7 | 20 | 6.766 |
+| 2/1 | old 4×2 | 6.2 | 20 | 6.700 |
+| 2/2 | new 4×2 | 15.1 | 8 | 6.760 |
+| 3/1 | new 4×2 | 13.3 | 8 | 7.000 |
+| 3/2 | old 4×2 | 53.5 | 20 | 5.724 |
+
+Warm resident medians: new 7.000 (range 6.760–7.147), old 6.700
+(range 5.724–6.766) docs/s. New wins all three pairs, +4.5% median,
+with twelve fewer idle threads. This shows no observed warm-throughput
+loss for this sample, not a controlled general speedup: background CPU
+load varies, especially in pair 3, and the fresh-process medians above
+were lower. Keep the bounded implementation and retain the explicit
+4×2 bulk configuration recommendation.
+
+```sh
+python -B tools/check_session_identity.py <new-binary> <model-dir> --count 48 --baseline <old-binary> --resident-pairs 3
+```

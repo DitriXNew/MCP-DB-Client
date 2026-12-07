@@ -220,11 +220,16 @@ cargo test --release --features sidecar-model --bin rcore-sidecar --test sidecar
 
 Windows x86_64 requires the Microsoft Visual C++ x64 2015–2022 Redistributable
 (dynamic CRT, /MD) and the matching DirectML.dll (the release ZIP includes it);
-Linux x86_64 is CPU-only with glibc 2.28 or newer. The release uses the
+Linux x86_64 is CPU-only with glibc 2.28 or newer and GCC 8-era runtime
+ABI limits (GLIBCXX_3.4.25, CXXABI_1.3.11, GCC_7.0.0). The release uses the
 offline sidecar-model feature (no Hugging Face download code); fastembed
 retains online downloads for rcore.dll. The model is not bundled.
 The default-feature binary is useful for protocol tests but cannot configure a
 model. Java owns model download, process supervision, indexing and vector cache.
+The add-in release can succeed without a platform sidecar asset if that
+sidecar's build, test, packaging or upload fails. Java must then continue
+with keyword-only search and an actionable message (install the matching
+platform sidecar from a successful release, or configure a local binary).
 
 ### Transport
 
@@ -234,24 +239,31 @@ flushed immediately; requests execute serially in arrival order. The optional
 ORT/tracing warnings and errors go to stderr; drain it separately. EOF exits normally; `shutdown`
 acknowledges then exits. On Linux the process registers
 `PR_SET_PDEATHSIG(SIGKILL)`. Java must supply its own process ID via
-`RCORE_SIDECAR_PARENT_PID`; a mismatch exits nonzero on stderr, including
-reparenting before startup. Without the variable only a parent change during
+`RCORE_SIDECAR_PARENT_PID` or `--parent-pid <pid>` (the flag wins);
+a mismatch exits nonzero on stderr, including
+reparenting before startup. Without either setting only a parent change during
 registration can be detected. Spawn from a dedicated long-lived Java thread:
 Linux parent-death signals follow the spawning thread, not just the process.
 PID 1 is valid when it is the expected JVM. On Windows Java must place each
-sidecar in a Job Object with `KILL_ON_JOB_CLOSE`.
+sidecar in a Job Object with `KILL_ON_JOB_CLOSE`. The flag is accepted
+on Windows but does not replace the Job Object. Unknown arguments,
+repeated flags and invalid flag PIDs exit nonzero with a stderr diagnostic.
 
 Request: `{"id":1,"method":"info","params":{}}`.
 Success: `{"id":1,"ok":true,"result":{...}}`.
 Error: `{"id":1,"ok":false,"error":{"code":"bad_payload","message":"..."}}`.
+This is not JSON-RPC: the `jsonrpc` field is rejected.
 Blank/whitespace-only lines are ignored. Invalid UTF-8 or malformed JSON
-receives `id:null`; valid JSON with a bad request shape echoes its ID.
+receives `bad_payload` with its top-level ID if recoverable (otherwise null);
+valid JSON with a bad request shape echoes its ID.
 The line limit is 8 MiB excluding LF (oversized lines are drained, with
 `request_too_large` and null ID); each text including the prefix is limited to
 65,536 Unicode scalar values before tokenization (`text_too_large`).
+An embed request can contain at most 1024 texts (`request_too_large`).
 Errors do not stop the protocol. Error codes: `bad_payload`,
 `unknown_method`, `model_load_failed`, `not_configured`, `embed_failed`,
-`internal`, `request_too_large`, `text_too_large`. An error never carries partial vectors.
+`internal`, `request_too_large`, `text_too_large`, `invalid_config`.
+An error never carries partial vectors.
 
 ### configure
 
@@ -273,7 +285,13 @@ optionally Normalize. Dense, last-token and other chains are rejected until
 supported. The sidecar applies masked mean pooling and L2 normalization.
 
 `max_length` defaults to 512, range 2–512, capped by model/tokenizer limits.
-`intra_threads` defaults to 4 per session, positive. `sessions` defaults to
+`intra_threads` defaults to max(1, floor(available_parallelism / 2))
+per session, where available_parallelism is Rust's available logical CPU
+count (1 if unavailable). Explicit values must be in 1..=available_parallelism
+and sessions × intra_threads must not exceed 2 × available_parallelism;
+violations return `invalid_config` with the applicable limit.
+Tokenizer-internal parallelism is disabled in the sidecar; ONNX sessions
+provide the parallelism instead. `sessions` defaults to
 1 (conservative fixed RAM budget), range 1–4. `micro_batch` defaults to 1,
 range 1–32; opt-in only for documents. `device` defaults to `cpu`;
 `dml` explicitly requests Windows DirectML, with an error on registration
@@ -289,7 +307,8 @@ The success result contains:
   bytes), `file_sha256` (filename-to-SHA-256 map for every loaded file);
 - `max_length` (effective tokenizer truncation), `model_dim`, `dim` (default
   output dimension), `module_chain:["mean_pooling","l2_normalize"]`;
-- `device`, `intra_threads`, `sessions`, `inference_batch_size`,
+- `device`, `intra_threads`, `sessions`, `inference_batch_size` (document
+  micro-batch size), `query_batch_size:1`,
   `query_prefix`, `document_prefix`.
 
 Each session owns an independent model instance (memory scales with sessions).
@@ -376,6 +395,8 @@ python tools/quantize_candidates.py <output-dir> <semantic-bench-dir> --candidat
 python tools/quantize_candidates.py <output-dir> <semantic-bench-dir> --candidate static
 python tools/measure_sidecar.py <sidecar-executable> <output-dir> <snapshot-dir> <semantic-bench-dir> --phase quality
 python tools/measure_sidecar.py <sidecar-executable> <output-dir> <snapshot-dir> <semantic-bench-dir> --phase speed
+python tools/check_session_identity.py <sidecar-executable> <output-dir> --harness <semantic-bench-dir>
+python tools/check_session_identity.py <sidecar-executable> <output-dir> --count 48 --rounds 3 --baseline <pre-fix-executable>
 ```
 
 See [measured export parity, batch drift and throughput](tools/MEASUREMENTS.md).
@@ -399,4 +420,4 @@ minutes under full machine load, not tens of minutes.
   `degraded:true`, `error:{code:"embed_failed",message:"..."}` in the result.
   Scores and min_score use keyword semantics for that degraded result.
 - Sidecar errors additionally include `not_configured`, `request_too_large`,
-  and `text_too_large`. No partial vector arrays are returned.
+  `text_too_large` and `invalid_config`. No partial vector arrays are returned.

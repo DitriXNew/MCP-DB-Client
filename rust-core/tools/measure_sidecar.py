@@ -126,17 +126,24 @@ def main():
                             reference=stats(cos(v,ref[role])),alone_batch=stats(cos(alone,v[indexes])),
                             byte_equal=bool(np.array_equal(alone,v[indexes])))
                         if role=="document":
-                            np.save(a.model_dir/("accept-"+model+".npy"),v)
+                            singleton_docs=v
+                # Probe cross-slot identity as well as within a single session.
+                # Use a thread budget valid even on low-core machines.
+                with Sidecar(a,model,sessions=2,threads=1) as sc:
+                    for role,texts in (("document",docs),("query",queries)):
+                        v=np.concatenate([sc.embed(c,role) for c in chunks(texts)])
+                        indexes=[i for i in (0,1,2,11,31,43,65,88,100,150) if i<len(texts)]
+                        alone=np.concatenate([sc.embed([texts[i]],role) for i in indexes])
+                        log(model=model,role=role,sessions=2,
+                            alone_batch=stats(cos(alone,v[indexes])),
+                            byte_equal=bool(np.array_equal(alone,v[indexes])))
                 with Sidecar(a,model,micro=4) as sc:
                     v=np.concatenate([sc.embed(c,"document") for c in chunks(docs)])
-                    alone=np.load(a.model_dir/("accept-"+model+".npy"))
+                    alone=singleton_docs
                     log(model=model,micro=4,alone_batch=stats(cos(v,alone)),
                         max_abs=float(np.max(np.abs(v-alone))),byte_equal=bool(np.array_equal(v,alone)))
             except Exception as e:
                 log(model=model,error=str(e))
-            finally:
-                f=a.model_dir/("accept-"+model+".npy")
-                if f.exists(): f.unlink()
     else:
         def run(model,sessions,threads,micro):
             before=cpu_percent()

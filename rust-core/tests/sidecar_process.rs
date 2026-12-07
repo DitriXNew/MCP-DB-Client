@@ -2,6 +2,123 @@ use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+fn run_requests(input: &[u8]) -> Vec<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn malformed_requests_echo_recoverable_top_level_ids() {
+    let replies = run_requests(
+        b"{\"id\":17,\"method\":\"embed\",\"params\":{\"texts\":[\"\xff\"]}}\n\
+        {\"method\":\"embed\",\"params\":{\"texts\":[\"\\ud800\"]},\"id\":\"surrogate\"}\n\
+        {\"id\":{\"a\":1},\"method\":\n\
+        {\"params\":{\"id\":99},\"method\":\n\
+        {\"id\":5,\"jsonrpc\":\"2.0\",\"method\":\"info\"}\n\
+        {\"id\":6,\"method\":\"info\"}\n",
+    );
+    assert_eq!(replies.len(), 6);
+    for (reply, id) in replies[..5].iter().zip([
+        serde_json::json!(17),
+        serde_json::json!("surrogate"),
+        serde_json::json!({"a":1}),
+        Value::Null,
+        serde_json::json!(5),
+    ]) {
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], "bad_payload");
+    }
+    assert_eq!(replies[5]["ok"], true);
+}
+
+#[test]
+fn thread_and_text_limits_precede_model_loading() {
+    use serde_json::json;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let config = |threads, sessions| {
+        json!({"method":"configure","params":{
+        "model_path":"missing","intra_threads":threads,"sessions":sessions}})
+    };
+    let embed = |n| json!({"method":"embed","params":{"texts":vec![""; n],"role":"query"}});
+    let requests = [
+        config(100000, 1),
+        config(0, 1),
+        config(cores + 1, 1),
+        config(cores, 3),
+        config(cores, 2),
+        embed(1025),
+        embed(1024),
+    ];
+    let input = requests
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let replies = run_requests(input.as_bytes());
+    assert_eq!(replies.len(), requests.len());
+    for r in &replies[..3] {
+        assert_eq!(r["error"]["code"], "invalid_config");
+        assert!(r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("1..={cores}")));
+    }
+    assert_eq!(replies[3]["error"]["code"], "invalid_config");
+    assert!(replies[3]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("<= {}", 2 * cores)));
+    assert_eq!(replies[4]["error"]["code"], "model_load_failed");
+    assert_eq!(replies[5]["error"]["code"], "request_too_large");
+    assert!(replies[5]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("1024"));
+    assert_eq!(replies[6]["error"]["code"], "not_configured");
+    let invalid_numbers = [json!(-1), json!(u64::MAX), json!(1.5)];
+    for threads in invalid_numbers {
+        let request =
+            json!({"method":"configure","params":{"model_path":"missing","intra_threads":threads}});
+        let replies = run_requests(request.to_string().as_bytes());
+        assert_eq!(replies[0]["error"]["code"], "invalid_config");
+        assert!(replies[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("1..={cores}")));
+    }
+}
+
+#[test]
+fn invalid_command_line_is_rejected() {
+    for args in [
+        vec!["--unknown"],
+        vec!["--parent-pid"],
+        vec!["--parent-pid", "0"],
+        vec!["--parent-pid", "1", "--parent-pid", "2"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(args[0]));
+    }
+}
+
 #[test]
 fn process_exits_on_eof_and_keeps_stdout_json_only() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
@@ -87,6 +204,22 @@ fn parent_pid_mismatch_is_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("parent PID mismatch"));
     assert!(out.stdout.is_empty());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
+        .env("RCORE_SIDECAR_PARENT_PID", "invalid")
+        .args(["--parent-pid", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let out = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
+        .env("RCORE_SIDECAR_PARENT_PID", std::process::id().to_string())
+        .args(["--parent-pid", "2147483647"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("parent PID mismatch"));
 }
 
 #[cfg(feature = "sidecar-model")]
@@ -111,6 +244,8 @@ fn real_model_stdout_and_microbatch() {
         request.clone(),
         config(4),
         request,
+        json!({"method":"configure","params":{"model_path":path,"intra_threads":100000}}),
+        json!({"method":"info"}),
         json!({"method":"configure","params":{"model_path":"missing"}}),
     ];
     let mut child = Command::new(env!("CARGO_BIN_EXE_rcore-sidecar"))
@@ -131,11 +266,19 @@ fn real_model_stdout_and_microbatch() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 7);
     for line in &lines[..4] {
         assert_eq!(line["ok"], true, "{line}");
     }
-    assert_eq!(lines[4]["error"]["code"], "model_load_failed");
+    assert_eq!(lines[4]["error"]["code"], "invalid_config");
+    assert_eq!(lines[5]["result"]["model"], lines[2]["result"]);
+    assert_eq!(lines[6]["error"]["code"], "model_load_failed");
+    assert_eq!(lines[5]["result"]["model"]["inference_batch_size"], 4);
+    assert_eq!(lines[5]["result"]["model"]["query_batch_size"], 1);
+    assert_eq!(
+        lines[0]["result"]["intra_threads"],
+        (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).max(1)
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("model_load_failed"));
     let decode = |v: &Value| {
         STANDARD

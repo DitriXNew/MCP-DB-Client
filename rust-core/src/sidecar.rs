@@ -7,6 +7,7 @@ mod protocol;
 use protocol::codes;
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 65536;
+const MAX_TEXTS: usize = 1024;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -74,7 +75,7 @@ struct Configure {
     #[serde(default = "default_max_length")]
     max_length: usize,
     #[serde(default = "default_threads")]
-    intra_threads: usize,
+    intra_threads: serde_json::Number,
     #[serde(default)]
     device: Device,
     #[serde(default = "default_sessions")]
@@ -97,8 +98,12 @@ fn default_max_length() -> usize {
 fn default_sessions() -> usize {
     1
 }
-fn default_threads() -> usize {
-    4
+fn default_threads() -> serde_json::Number {
+    (available_threads() / 2).max(1).into()
+}
+
+fn available_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -110,10 +115,28 @@ enum Device {
 }
 
 impl Configure {
+    fn validate_threads(&self) -> Result<(), String> {
+        let limit = available_threads();
+        let threads = self
+            .intra_threads
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=limit).contains(n))
+            .ok_or_else(|| {
+                format!("intra_threads must be in 1..={limit} (available_parallelism)")
+            })?;
+        let total_limit = limit.saturating_mul(2);
+        if self.sessions.saturating_mul(threads) > total_limit {
+            return Err(format!(
+                "sessions * intra_threads must be <= {total_limit} (2 * available_parallelism)"
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.max_length < 2
             || self.max_length > 512
-            || self.intra_threads == 0
             || !(1..=4).contains(&self.sessions)
             || !(1..=32).contains(&self.micro_batch)
             || self.query_prefix.chars().count() > MAX_TEXT_CHARS
@@ -121,7 +144,7 @@ impl Configure {
             || self.truncate_dim == Some(0)
         {
             return Err(
-                "max_length 2..=512, sessions 1..=4, micro_batch 1..=32, positive threads/truncation, bounded prefixes required".into(),
+                "max_length 2..=512, sessions 1..=4, micro_batch 1..=32, positive truncation, bounded prefixes required".into(),
             );
         }
         let p = std::path::Path::new(&self.model_file);
@@ -274,7 +297,9 @@ impl Backend {
                 .with_pooling(Pooling::Mean),
                 InitOptionsUserDefined::new()
                     .with_max_length(max_length)
-                    .with_intra_threads(c.intra_threads)
+                    .with_intra_threads(
+                        c.intra_threads.as_u64().expect("validated threads") as usize
+                    )
                     .with_execution_providers(providers.clone()),
             )
             .map_err(|e| format!("load model: {e}"))
@@ -302,7 +327,8 @@ impl Backend {
             "configured": true, "model_fingerprint": model_hash, "file_sha256": files,
             "max_length": max_length, "model_dim": dim, "dim": default_dim,
             "device": match c.device { Device::Cpu => "cpu", Device::Dml => "dml" },
-            "intra_threads": c.intra_threads, "sessions": c.sessions, "inference_batch_size": c.micro_batch,
+            "intra_threads": c.intra_threads, "sessions": c.sessions,
+            "inference_batch_size": c.micro_batch, "query_batch_size": 1,
             "query_prefix": c.query_prefix, "document_prefix": c.document_prefix,
             "module_chain": ["mean_pooling", "l2_normalize"]
         });
@@ -453,6 +479,8 @@ fn dispatch(state: &mut Option<Backend>, request: Request) -> (Value, bool) {
         "configure" => {
             let c: Configure = parse(params)?;
             c.validate().map_err(|e| (codes::BAD_PAYLOAD, e))?;
+            c.validate_threads()
+                .map_err(|e| (codes::INVALID_CONFIG, e))?;
             *state = None;
             let backend = Backend::load(c).map_err(|e| {
                 eprintln!("model_load_failed: {e}");
@@ -464,6 +492,12 @@ fn dispatch(state: &mut Option<Backend>, request: Request) -> (Value, bool) {
         }
         "embed" => {
             let req: Embed = parse(params)?;
+            if req.texts.len() > MAX_TEXTS {
+                return Err((
+                    codes::REQUEST_TOO_LARGE,
+                    format!("texts exceeds {MAX_TEXTS} entries"),
+                ));
+            }
             if req.texts.iter().any(|t| t.chars().count() > MAX_TEXT_CHARS) {
                 return Err((
                     codes::TEXT_TOO_LARGE,
@@ -533,6 +567,37 @@ fn bounded_line(input: &mut impl BufRead) -> io::Result<Option<Result<Vec<u8>, (
     }
 }
 
+// Recover only the top-level id, never dispatch a repaired request. IgnoredAny
+// skips string contents (including unpaired surrogate escapes). Keep an id
+// already parsed if syntax later in the object is broken.
+fn recover_id(line: &[u8]) -> Value {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct IdVisitor<'a>(&'a mut Value);
+    impl<'de> Visitor<'de> for IdVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a request object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "id" {
+                    *self.0 = map.next_value()?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let lossy = String::from_utf8_lossy(line);
+    let mut id = Value::Null;
+    let _ = serde::Deserializer::deserialize_map(
+        &mut serde_json::Deserializer::from_str(&lossy),
+        IdVisitor(&mut id),
+    );
+    id
+}
+
 fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut state = None;
     while let Some(line) = bounded_line(&mut input)? {
@@ -573,7 +638,7 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                     }
                 }
                 Err(e) => (
-                    response(Value::Null, Err((codes::BAD_PAYLOAD, e.to_string()))),
+                    response(recover_id(&line), Err((codes::BAD_PAYLOAD, e.to_string()))),
                     false,
                 ),
             },
@@ -588,25 +653,47 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn parse_pid(value: &str, source: &str) -> io::Result<i32> {
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {source}: expected a positive PID"),
+            )
+        })
+}
+
+fn parent_arg() -> io::Result<Option<i32>> {
+    let mut args = std::env::args_os().skip(1);
+    let mut parent = None;
+    while let Some(arg) = args.next() {
+        if arg == "--parent-pid" && parent.is_none() {
+            let value = args.next().unwrap_or_default();
+            parent = Some(parse_pid(&value.to_string_lossy(), "--parent-pid")?);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown or repeated argument: {}", arg.to_string_lossy()),
+            ));
+        }
+    }
+    Ok(parent)
+}
+
 #[cfg(target_os = "linux")]
-fn bind_parent() -> io::Result<()> {
+fn bind_parent(parent: Option<i32>) -> io::Result<()> {
     unsafe {
-        let parent = std::env::var("RCORE_SIDECAR_PARENT_PID")
-            .ok()
-            .map(|value| {
-                value
-                    .parse::<libc::pid_t>()
-                    .ok()
-                    .filter(|&pid| pid > 0)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "invalid RCORE_SIDECAR_PARENT_PID",
-                        )
-                    })
-            })
-            .transpose()?
-            .unwrap_or_else(|| libc::getppid());
+        let parent = match parent {
+            Some(pid) => pid,
+            None => std::env::var("RCORE_SIDECAR_PARENT_PID")
+                .ok()
+                .map(|value| parse_pid(&value, "RCORE_SIDECAR_PARENT_PID"))
+                .transpose()?
+                .unwrap_or_else(|| libc::getppid()),
+        };
         if libc::prctl(
             libc::PR_SET_PDEATHSIG,
             libc::SIGKILL as libc::c_ulong,
@@ -628,8 +715,13 @@ fn bind_parent() -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let _parent = parent_arg()?;
     #[cfg(target_os = "linux")]
-    bind_parent()?;
+    bind_parent(_parent)?;
+    // Each model already has its own ONNX thread pool. Singleton tokenization
+    // does not benefit from an additional machine-wide Rayon pool.
+    #[cfg(feature = "sidecar-model")]
+    std::env::set_var("TOKENIZERS_PARALLELISM", "false");
     #[cfg(feature = "sidecar-model")]
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
