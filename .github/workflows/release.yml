@@ -16,6 +16,8 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
     runs-on: windows-latest
 
     steps:
@@ -127,3 +129,73 @@ jobs:
             build/artifacts/http1c-addin-full-v${{ steps.version.outputs.VERSION }}.zip
             build/artifacts/http1c-addin.zip
             build/artifacts/http1c-addin-full.zip
+
+  sidecar-linux:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+      - name: Install Zig and cargo-zigbuild
+        run: |
+          python -m pip install ziglang==0.14.1
+          cargo install cargo-zigbuild --locked --version 0.20.1
+      - name: Build offline sidecar for glibc 2.28
+        working-directory: rust-core
+        run: cargo zigbuild --locked --release --features sidecar-model --bin rcore-sidecar --target x86_64-unknown-linux-gnu.2.28
+      - name: Check runtime ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=rust-core/target/x86_64-unknown-linux-gnu/release/rcore-sidecar
+          max=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+          echo "Max GLIBC symbol: $max"
+          deps=$(ldd "$bin")
+          echo "$deps"
+          test "$(printf '%s\n' "$max" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28
+          if grep -Ei 'libssl|libcrypto|not found' <<<"$deps"; then exit 1; fi
+      - name: Test offline protocol and Linux parent guard
+        working-directory: rust-core
+        run: cargo test --locked --test sidecar_process
+      - name: Package and upload Linux sidecar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tar -czf rcore-sidecar-linux-x86_64.tar.gz -C rust-core/target/x86_64-unknown-linux-gnu/release rcore-sidecar
+          gh release upload "v$VERSION" rcore-sidecar-linux-x86_64.tar.gz --clobber
+
+  sidecar-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+      - name: Build offline sidecar
+        working-directory: rust-core
+        run: cargo build --locked --release --features sidecar-model --bin rcore-sidecar --target x86_64-pc-windows-msvc
+      - name: Package and upload Windows sidecar
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $dir = "rust-core/target/x86_64-pc-windows-msvc/release"
+          $stage = New-Item -ItemType Directory -Path build/sidecar-windows -Force
+          Copy-Item "$dir/rcore-sidecar.exe" "$stage/rcore-sidecar.exe"
+          [IO.File]::WriteAllBytes("$stage/DirectML.dll", [IO.File]::ReadAllBytes("$dir/DirectML.dll"))
+          Compress-Archive -Path "$stage/*" -DestinationPath "rcore-sidecar-windows-x86_64.zip"
+          gh release upload "v$env:VERSION" rcore-sidecar-windows-x86_64.zip --clobber

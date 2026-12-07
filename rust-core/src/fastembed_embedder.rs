@@ -110,33 +110,29 @@ pub fn resolve_model(name: &str) -> Result<EmbeddingModel, String> {
 
 /// Which onnxruntime execution provider to request for inference.
 ///
-/// ort registers EPs **best-effort**: CPU is the always-present default, so
-/// requesting DirectML (`DirectML`/`Auto`) and finding no usable GPU/driver makes
-/// ort **log and silently fall back to CPU** — no manual fallback code is needed.
-/// `Auto` is the recommended default: try the GPU, transparently degrade to CPU.
+/// Legacy Auto tries DirectML on Windows and may fall back to CPU.
+/// Explicit DirectML registration fails if the provider is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     /// Force CPU: register no GPU EP (empty list ⇒ ort's default CPU EP).
     Cpu,
-    /// Request DirectML explicitly (still auto-falls-back to CPU if unavailable).
+    /// Request DirectML explicitly (registration failure is an error).
     DirectML,
-    /// Try DirectML, transparently fall back to CPU. Same EP list as `DirectML`;
-    /// distinct variant so callers/echoes can tell an explicit `dml` from `auto`.
+    /// Try DirectML on Windows, transparently fall back to CPU.
     Auto,
 }
 
 impl Device {
-    /// Build the ort execution-provider list this device selects.
-    ///
-    ///   * `Cpu`              → `vec![]` (empty ⇒ ort's default CPU EP only).
-    ///   * `DirectML`/`Auto`  → `vec![DirectML::default().build()]` — registered
-    ///     best-effort; ort falls back to CPU automatically if DirectML can't
-    ///     initialize (no GPU/driver). fastembed, seeing a DirectML EP, also sets
-    ///     the DML-required session opts (memory_pattern + parallel_execution off).
+    /// Select the target-specific execution provider.
     fn execution_providers(self) -> Vec<ExecutionProviderDispatch> {
         match self {
             Device::Cpu => vec![],
-            Device::DirectML | Device::Auto => vec![ort::ep::DirectML::default().build()],
+            #[cfg(windows)]
+            Device::DirectML => vec![ort::ep::DirectML::default().build().error_on_failure()],
+            #[cfg(windows)]
+            Device::Auto => vec![ort::ep::DirectML::default().build()],
+            #[cfg(not(windows))]
+            Device::DirectML | Device::Auto => vec![],
         }
     }
 }
@@ -373,7 +369,8 @@ impl FastEmbedder {
         let mut bulk_pool = Vec::with_capacity(m);
         for _ in 0..m {
             bulk_pool.push(Mutex::new(Some(
-                Self::load_local(model_path, bulk_t).map_err(|e| format!("load bulk model: {e}"))?,
+                Self::load_local(model_path, bulk_t)
+                    .map_err(|e| format!("load bulk model: {e}"))?,
             )));
         }
         let query =
@@ -437,7 +434,11 @@ impl FastEmbedder {
         let tokenizer_files = TokenizerFiles {
             tokenizer_file: read("tokenizer.json")?,
             config_file: read("config.json")?,
-            special_tokens_map_file: read("special_tokens_map.json")?,
+            special_tokens_map_file: match std::fs::read(dir.join("special_tokens_map.json")) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"{}".to_vec(),
+                Err(e) => return Err(format!("read special_tokens_map.json: {e}")),
+            },
             tokenizer_config_file: read("tokenizer_config.json")?,
         };
 
@@ -448,6 +449,7 @@ impl FastEmbedder {
         TextEmbedding::try_new_from_user_defined(
             model,
             InitOptionsUserDefined::new()
+                .with_max_length(512)
                 .with_intra_threads(tuning.threads)
                 .with_execution_providers(tuning.device.execution_providers()),
         )
@@ -492,19 +494,12 @@ impl FastEmbedder {
         }
     }
 
-    /// Run a batch through one of the model instances, prepending `prefix` to
-    /// each input. On any error (poisoned lock or an ort inference failure) we
-    /// return one all-zero vector per input: the ingest/search pipeline already
-    /// treats all-zero vectors as "no signal" (skipped, never indexed, never a
-    /// hit), so a transient embed failure degrades gracefully instead of
-    /// panicking across the FFI boundary. Failures are additionally recorded in
-    /// `last_error` (see [`Self::note_error`]) so they are visible via `stats`.
+    /// Run a batch; failures return no vectors and record the diagnostic.
     fn run(
         model: &Mutex<TextEmbedding>,
         last_error: &Mutex<Option<String>>,
         prefix: &str,
         texts: &[String],
-        dim: usize,
         batch: usize,
     ) -> Vec<Vec<f32>> {
         let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
@@ -516,27 +511,22 @@ impl FastEmbedder {
                     last_error,
                     "embed skipped — model mutex poisoned".to_string(),
                 );
-                return vec![vec![0.0; dim]; texts.len()];
+                return Vec::new();
             }
         };
         // Explicit sub-batch keeps concurrent-session peak memory bounded.
         match guard.embed(prefixed, Some(batch)) {
             Ok(vecs) => vecs,
             Err(e) => {
-                // Surface the underlying ort/tokenizer error (was silently
-                // swallowed). All-zero vectors still signal "no signal" downstream.
                 let msg = format!("embed failed for {} texts: {e}", texts.len());
                 eprintln!("rcore: {msg}");
                 Self::note_error(last_error, msg);
-                vec![vec![0.0; dim]; texts.len()]
+                Vec::new()
             }
         }
     }
 
-    /// Bulk-path variant of [`Self::run`] over an `Option`al session slot:
-    /// a trimmed slot ([`Embedder::trim_bulk`]) is lazily re-created from the
-    /// stored [`ReloadSpec`] before embedding. Same zero-vector degradation on
-    /// any failure (lock poison, reload error, ort error).
+    /// Reload a trimmed session if needed; return no vectors on failure.
     fn run_bulk(&self, idx: usize, texts: &[String]) -> Vec<Vec<f32>> {
         let prefixed: Vec<String> = texts
             .iter()
@@ -550,7 +540,7 @@ impl FastEmbedder {
                     &self.last_error,
                     "embed skipped — model mutex poisoned".to_string(),
                 );
-                return vec![vec![0.0; self.dim]; texts.len()];
+                return Vec::new();
             }
         };
         if guard.is_none() {
@@ -561,7 +551,7 @@ impl FastEmbedder {
                     let msg = format!("bulk session reload failed: {e}");
                     eprintln!("rcore: {msg}");
                     Self::note_error(&self.last_error, msg);
-                    return vec![vec![0.0; self.dim]; texts.len()];
+                    return Vec::new();
                 }
             }
         }
@@ -572,7 +562,7 @@ impl FastEmbedder {
                 let msg = format!("embed failed for {} texts: {e}", texts.len());
                 eprintln!("rcore: {msg}");
                 Self::note_error(&self.last_error, msg);
-                vec![vec![0.0; self.dim]; texts.len()]
+                Vec::new()
             }
         }
     }
@@ -632,12 +622,11 @@ impl Embedder for FastEmbedder {
             &self.last_error,
             QUERY_PREFIX,
             &one,
-            self.dim,
             self.embed_batch,
         )
         .into_iter()
         .next()
-        .unwrap_or_else(|| vec![0.0; self.dim])
+        .unwrap_or_default()
     }
 
     fn last_error(&self) -> Option<String> {
@@ -701,7 +690,10 @@ mod model_tests {
         );
         for name in crate::core::SUPPORTED_MODEL_NAMES {
             assert!(crate::core::validate_model_name(name).is_ok());
-            assert!(resolve_model(name).is_ok(), "core name '{name}' must resolve");
+            assert!(
+                resolve_model(name).is_ok(),
+                "core name '{name}' must resolve"
+            );
         }
     }
 }
@@ -743,12 +735,16 @@ mod conc_tests {
                     .map(|i| format!("scenario {t} segment {i} unique{i} {long}"))
                     .collect();
                 let v = e.embed_passages(&texts);
-                let zeros = v.iter().filter(|x| x.iter().all(|&f| f == 0.0)).count();
+                let zeros = texts.len() - v.len()
+                    + v.iter().filter(|x| x.iter().all(|&f| f == 0.0)).count();
                 eprintln!("thread {t}: {} vecs, {} all-zero (failed)", v.len(), zeros);
                 zeros
             }));
         }
         let total_zeros: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        eprintln!("TOTAL all-zero (failed) = {total_zeros} / {}", workers * 500);
+        eprintln!(
+            "TOTAL all-zero (failed) = {total_zeros} / {}",
+            workers * 500
+        );
     }
 }

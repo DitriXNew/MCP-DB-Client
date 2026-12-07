@@ -15,6 +15,12 @@ use serde_json::Value;
 /// Stable error codes returned in the `error.code` field. Kept as `&'static str`
 /// constants so call sites (and future Stage 1 code) share one source of truth.
 pub mod codes {
+    pub const MODEL_LOAD_FAILED: &str = "model_load_failed";
+    pub const NOT_CONFIGURED: &str = "not_configured";
+    pub const EMBED_FAILED: &str = "embed_failed";
+    pub const REQUEST_TOO_LARGE: &str = "request_too_large";
+    pub const TEXT_TOO_LARGE: &str = "text_too_large";
+
     pub const UNKNOWN_METHOD: &str = "unknown_method";
     pub const BAD_PAYLOAD: &str = "bad_payload";
     pub const INTERNAL: &str = "internal";
@@ -69,7 +75,9 @@ impl Envelope {
     /// boundary never returns malformed JSON.
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            String::from(r#"{"ok":false,"error":{"code":"internal","message":"serialization failed"}}"#)
+            String::from(
+                r#"{"ok":false,"error":{"code":"internal","message":"serialization failed"}}"#,
+            )
         })
     }
 }
